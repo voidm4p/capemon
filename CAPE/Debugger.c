@@ -582,12 +582,60 @@ BOOL SoftwareBreakpointHandler(struct _EXCEPTION_POINTERS* ExceptionInfo)
 	return TRUE;
 }
 
+#ifdef _WIN64
+#define SYSCALL_WRAPPER_PROLOGUE	0x14
+#define SYSCALL_WRAPPER_ARGS_MAX	32
+
+//**************************************************************************************
+static BOOL IsSyscallWrapper(PCONTEXT Context)
+//**************************************************************************************
+{
+	// Variadic syscall wrapper: do_syscall(ssn, count, arg1, arg2, ...), as in rust_syscalls. It saves rsi and rdi below
+	// the stack pointer, where dispatching an exception would overwrite them, so the breakpoint goes on its first
+	// instruction instead of on the syscall.
+	static const BYTE Core[] = {
+		0x4D, 0x89, 0xC2,				// mov r10, r8
+		0x4C, 0x89, 0xCA,				// mov rdx, r9
+		0x4C, 0x8B, 0x44, 0x24, 0x28,	// mov r8, [rsp+28h]
+		0x4C, 0x8B, 0x4C, 0x24, 0x30,	// mov r9, [rsp+30h]
+		0x48, 0x83, 0xE9, 0x04			// sub rcx, 4
+	};
+
+	if (Context->Rdx > SYSCALL_WRAPPER_ARGS_MAX || !IsAddressAccessible((PBYTE)Context->Rip + SYSCALL_WRAPPER_PROLOGUE + sizeof(Core)))
+		return FALSE;
+
+	for (unsigned int Offset = 1; Offset <= SYSCALL_WRAPPER_PROLOGUE; Offset++)
+		if (!memcmp((PBYTE)Context->Rip + Offset, Core, sizeof(Core)))
+			return TRUE;
+
+	return FALSE;
+}
+
+//**************************************************************************************
+static void SyscallWrapperToCall(PCONTEXT Context)
+//**************************************************************************************
+{
+	// Turn the call to the wrapper into a call to the function, returning to the same address
+	PDWORD64 Stack = (PDWORD64)Context->Rsp;
+	unsigned int Count = (unsigned int)Context->Rdx;
+
+	Context->Rcx = Context->R8;
+	Context->Rdx = Context->R9;
+	Context->R8 = Stack[5];
+	Context->R9 = Stack[6];
+	for (unsigned int i = 4; i < Count; i++)
+		Stack[i + 1] = Stack[i + 3];
+}
+#endif
+
 //**************************************************************************************
 BOOL SyscallBreakpointHandler(struct _EXCEPTION_POINTERS* ExceptionInfo)
 //**************************************************************************************
 {
+	BOOL Wrapper = FALSE;
 #ifdef _WIN64
-	unsigned int SSN = (unsigned int)(DWORD_PTR)ExceptionInfo->ContextRecord->Rax;
+	Wrapper = IsSyscallWrapper(ExceptionInfo->ContextRecord);
+	unsigned int SSN = (unsigned int)(DWORD_PTR)(Wrapper ? ExceptionInfo->ContextRecord->Rcx : ExceptionInfo->ContextRecord->Rax);
 	PVOID CIP = (PVOID)ExceptionInfo->ContextRecord->Rip;
 #else
 	unsigned int SSN = (unsigned int)(DWORD_PTR)ExceptionInfo->ContextRecord->Eax;
@@ -610,7 +658,12 @@ BOOL SyscallBreakpointHandler(struct _EXCEPTION_POINTERS* ExceptionInfo)
 
 	log_direct_syscall(FunctionName, (PVOID)CIP);
 
-	if (g_config.sysbpmode == 1)
+#ifdef _WIN64
+	if (Wrapper)
+		SyscallWrapperToCall(ExceptionInfo->ContextRecord);
+#endif
+
+	if (g_config.sysbpmode == 1 && !Wrapper)
 	{
 		PSOFTBP SyscallBP = lookup_get(&SyscallBPs, (ULONG_PTR)ExceptionInfo->ExceptionRecord->ExceptionAddress, 0);
 
@@ -645,6 +698,47 @@ BOOL SyscallBreakpointHandler(struct _EXCEPTION_POINTERS* ExceptionInfo)
 	return TRUE;
 }
 
+#define DR6_BREAKPOINT_MASK	0xF
+#define DR6_SINGLE_STEP		0x4000
+
+//**************************************************************************************
+static PDWORD_PTR ContextDebugRegister(PCONTEXT Context, unsigned int Register)
+//**************************************************************************************
+{
+	switch (Register)
+	{
+		case 0: return (PDWORD_PTR)&Context->Dr0;
+		case 1: return (PDWORD_PTR)&Context->Dr1;
+		case 2: return (PDWORD_PTR)&Context->Dr2;
+		default: return (PDWORD_PTR)&Context->Dr3;
+	}
+}
+
+//**************************************************************************************
+static BOOL OwnsDebugRegister(PTHREADBREAKPOINTS ThreadBreakpoints, PCONTEXT Context, unsigned int Register)
+//**************************************************************************************
+{
+	return ThreadBreakpoints && ThreadBreakpoints->BreakpointInfo[Register].Address &&
+		(DWORD_PTR)ThreadBreakpoints->BreakpointInfo[Register].Address == *ContextDebugRegister(Context, Register);
+}
+
+//**************************************************************************************
+void ContextProtectThreadBreakpoints(PCONTEXT Context, PTHREADBREAKPOINTS ThreadBreakpoints)
+//**************************************************************************************
+{
+	// Put back our own breakpoints in a context the sample is about to load, leaving
+	// the debug registers we do not use as the sample set them
+	if (!ThreadBreakpoints || (Context->ContextFlags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS)
+		return;
+
+	for (unsigned int Register = 0; Register < NUMBER_OF_DEBUG_REGISTERS; Register++)
+	{
+		PBREAKPOINTINFO Info = &ThreadBreakpoints->BreakpointInfo[Register];
+		if (Info->Address && !OwnsDebugRegister(ThreadBreakpoints, Context, Register))
+			ContextSetThreadBreakpointEx(Context, Register, Info->Size, Info->Address, Info->Type, Info->HitCount, Info->Callback, TRUE);
+	}
+}
+
 //**************************************************************************************
 BOOL CAPEExceptionDispatcher(PEXCEPTION_RECORD ExceptionRecord, PCONTEXT Context)
 //**************************************************************************************
@@ -669,10 +763,21 @@ LONG WINAPI CAPEExceptionFilter(struct _EXCEPTION_POINTERS* ExceptionInfo)
 		PTEB teb = (PTEB)NtCurrentTeb();
 		DWORD saved_error = teb->LastErrorValue;
 
-		// Test Dr6 to see if this is a breakpoint
+		// Dr6 is sticky and the sample may use the debug registers too: a breakpoint is only ours
+		// if this thread has one registered at the address the register holds
+		PTHREADBREAKPOINTS RegisteredBreakpoints = GetThreadBreakpoints(CurrentThreadId);
 		for (bp = 0; bp < NUMBER_OF_DEBUG_REGISTERS; bp++)
-			if (ExceptionInfo->ContextRecord->Dr6 & (DWORD_PTR)(1 << bp))
+			if ((ExceptionInfo->ContextRecord->Dr6 & (DWORD_PTR)(1 << bp)) && OwnsDebugRegister(RegisteredBreakpoints, ExceptionInfo->ContextRecord, bp))
 				break;
+
+		if (bp == NUMBER_OF_DEBUG_REGISTERS && (ExceptionInfo->ContextRecord->Dr6 & DR6_BREAKPOINT_MASK) && !(ExceptionInfo->ContextRecord->Dr6 & DR6_SINGLE_STEP))
+		{
+#ifdef DEBUG_COMMENTS
+			DebugOutput("CAPEExceptionFilter: hardware breakpoint not internal, ignoring: 0x%p\n", ExceptionInfo->ExceptionRecord->ExceptionAddress);
+#endif
+			teb->LastErrorValue = saved_error;
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
 
 		// If not it's a single-step
 		if (bp == NUMBER_OF_DEBUG_REGISTERS)
@@ -733,42 +838,6 @@ LONG WINAPI CAPEExceptionFilter(struct _EXCEPTION_POINTERS* ExceptionInfo)
 			DebugOutput("CAPEExceptionFilter: Can't get BreakpointInfo for thread %d\n", CurrentThreadId);
 			teb->LastErrorValue = saved_error;
 			return EXCEPTION_CONTINUE_EXECUTION;
-		}
-
-		if (bp == 0 && ((DWORD_PTR)pBreakpointInfo->Address != ExceptionInfo->ContextRecord->Dr0))
-		{
-			if (pBreakpointInfo->Address)
-				DebugOutput("CAPEExceptionFilter: Anomaly detected! bp0 address 0x%p different to internal breakpoint 0x%p\n", ExceptionInfo->ContextRecord->Dr0, pBreakpointInfo->Address);
-			else
-				DebugOutput("CAPEExceptionFilter: breakpoint %d not internal, ignoring: 0x%p\n", bp, ExceptionInfo->ExceptionRecord->ExceptionAddress);
-			return EXCEPTION_CONTINUE_SEARCH;
-		}
-
-		if (bp == 1 && ((DWORD_PTR)pBreakpointInfo->Address != ExceptionInfo->ContextRecord->Dr1))
-		{
-			if (pBreakpointInfo->Address)
-				DebugOutput("CAPEExceptionFilter: Anomaly detected! bp1 address 0x%p different to internal breakpoint 0x%p\n", ExceptionInfo->ContextRecord->Dr1, pBreakpointInfo->Address);
-			else
-				DebugOutput("CAPEExceptionFilter: breakpoint %d not internal, ignoring: 0x%p\n", bp, ExceptionInfo->ExceptionRecord->ExceptionAddress);
-			return EXCEPTION_CONTINUE_SEARCH;
-		}
-
-		if (bp == 2 && ((DWORD_PTR)pBreakpointInfo->Address != ExceptionInfo->ContextRecord->Dr2))
-		{
-			if (pBreakpointInfo->Address)
-				DebugOutput("CAPEExceptionFilter: Anomaly detected! bp2 address 0x%p different to internal breakpoint 0x%p\n", ExceptionInfo->ContextRecord->Dr2, pBreakpointInfo->Address);
-			else
-				DebugOutput("CAPEExceptionFilter: breakpoint %d not internal, ignoring: 0x%p\n", bp, ExceptionInfo->ExceptionRecord->ExceptionAddress);
-			return EXCEPTION_CONTINUE_SEARCH;
-		}
-
-		if (bp == 3 && ((DWORD_PTR)pBreakpointInfo->Address != ExceptionInfo->ContextRecord->Dr3))
-		{
-			if (pBreakpointInfo->Address)
-				DebugOutput("CAPEExceptionFilter: Anomaly detected! bp3 address 0x%p different to internal breakpoint 0x%p\n", ExceptionInfo->ContextRecord->Dr3, pBreakpointInfo->Address);
-			else
-				DebugOutput("CAPEExceptionFilter: breakpoint %d not internal, ignoring: 0x%p\n", bp, ExceptionInfo->ExceptionRecord->ExceptionAddress);
-			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
 		if (pBreakpointInfo->HitCount)
@@ -2877,21 +2946,9 @@ void NtContinueHandler(PCONTEXT ThreadContext)
 		DWORD ThreadId = GetCurrentThreadId();
 		PTHREADBREAKPOINTS ThreadBreakpoints = GetThreadBreakpoints(ThreadId);
 
-		if (ThreadBreakpoints &&
-		(
-			ThreadContext->Dr0 != (DWORD64)ThreadBreakpoints->BreakpointInfo[0].Address ||
-			ThreadContext->Dr1 != (DWORD64)ThreadBreakpoints->BreakpointInfo[1].Address ||
-			ThreadContext->Dr2 != (DWORD64)ThreadBreakpoints->BreakpointInfo[2].Address ||
-			ThreadContext->Dr3 != (DWORD64)ThreadBreakpoints->BreakpointInfo[3].Address)
-		)
-		{
-#ifdef DEBUG_COMMENTS
-			DebugOutput("NtContinue(Ex) handler: restoring breakpoints for thread %d.\n", ThreadId);
-#endif
-			ContextSetThreadBreakpointsEx(ThreadContext, ThreadBreakpoints, TRUE);
-		}
+		ContextProtectThreadBreakpoints(ThreadContext, ThreadBreakpoints);
 
-		if (BreakOnNtContinue) {
+		if (BreakOnNtContinue && ThreadBreakpoints) {
 			BreakOnNtContinue = FALSE;
 			for (unsigned int Register = 0; Register < NUMBER_OF_DEBUG_REGISTERS; Register++) {
 				if (!ThreadBreakpoints->BreakpointInfo[Register].Address) {
