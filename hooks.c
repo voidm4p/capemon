@@ -1840,7 +1840,11 @@ static const struct {
 	// files, disks and devices
 	CONCEALS(FindFirstFileExA),
 	CONCEALS(FindFirstFileExW),
+	CONCEALS(FindNextFileA),
 	CONCEALS(FindNextFileW),
+	CONCEALS(FindClose),
+	CONCEALS(NtQueryAttributesFile),
+	CONCEALS(NtQueryFullAttributesFile),
 	CONCEALS(GetDiskFreeSpaceA),
 	CONCEALS(GetDiskFreeSpaceW),
 	CONCEALS(GetDiskFreeSpaceExA),
