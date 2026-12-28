@@ -598,6 +598,14 @@ void loq(int index, const char *category, const char *name,
 
 	get_lasterrors(&lasterror);
 
+	// this hook is only still called for what it returns (see keep_when_capped)
+	hookinfo = hook_info();
+	if (hookinfo->current_hook && hookinfo->current_hook->hook_disabled && hookinfo->current_hook->keep_when_capped &&
+		!strcmp(name, hookinfo->current_hook->funcname)) {
+		set_lasterrors(&lasterror);
+		return;
+	}
+
 	hook_disable();
 
 	if (!TryEnterCriticalSection(&g_mutex))

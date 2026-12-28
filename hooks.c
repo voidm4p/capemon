@@ -48,6 +48,10 @@ void disable_tail_call_optimization(void)
 #define HOOK(library, funcname) {L###library, #funcname, NULL, NULL, \
 	&New_##funcname, (void **) &Old_##funcname, NULL, FALSE, FALSE, 0, FALSE}
 
+// Hides something from the caller, so it is still called past the API caps (see keep_when_capped)
+#define HOOK_KEEP(library, funcname) {L###library, #funcname, NULL, NULL, \
+	&New_##funcname, (void **) &Old_##funcname, NULL, FALSE, FALSE, 0, FALSE, .keep_when_capped = TRUE}
+
 #define HOOK_WITHNAME(library, funcname, mangled) {L###library, mangled, NULL, NULL, \
     &New_##funcname, (void **) &Old_##funcname, NULL, FALSE, FALSE, 0, FALSE}
 
@@ -215,8 +219,8 @@ hook_t full_hooks[] = {
 #endif
 
 	// File Hooks
-	HOOK(ntdll, NtQueryAttributesFile),
-	HOOK(ntdll, NtQueryFullAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryFullAttributesFile),
 	HOOK(ntdll, NtCreateFile),
 	HOOK(ntdll, NtOpenFile),
 	HOOK(ntdll, NtReadFile),
@@ -238,11 +242,11 @@ hook_t full_hooks[] = {
 	HOOK(kernel32, CreateDirectoryExW),
 	HOOK(kernel32, RemoveDirectoryA),
 	HOOK(kernel32, RemoveDirectoryW),
-	HOOK(kernel32, FindFirstFileExA),
-	HOOK(kernel32, FindFirstFileExW),
-	HOOK(kernel32, FindNextFileA),
-	HOOK(kernel32, FindNextFileW),
-	HOOK(kernel32, FindClose),
+	HOOK_KEEP(kernel32, FindFirstFileExA),
+	HOOK_KEEP(kernel32, FindFirstFileExW),
+	HOOK_KEEP(kernel32, FindNextFileA),
+	HOOK_KEEP(kernel32, FindNextFileW),
+	HOOK_KEEP(kernel32, FindClose),
 	// Covered by NtCreateFile() but still grab this information
 	HOOK(kernel32, CopyFileA),
 	HOOK(kernel32, CopyFileW),
@@ -930,8 +934,8 @@ hook_t native_hooks[] = {
 	HOOK_SPECIAL(ntdll, NtCreateUserProcess),
 
 	// File Hooks
-	HOOK(ntdll, NtQueryAttributesFile),
-	HOOK(ntdll, NtQueryFullAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryFullAttributesFile),
 	//HOOK(ntdll, NtCreateFile),
 	HOOK(ntdll, NtOpenFile),
 	HOOK(ntdll, NtReadFile),
@@ -1216,8 +1220,8 @@ hook_t office_hooks[] = {
 	HOOK_NOTAIL_ALT(kernel32, MoveFileWithProgressTransactedW, 6),
 
 	// File Hooks
-	HOOK(ntdll, NtQueryAttributesFile),
-	HOOK(ntdll, NtQueryFullAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryFullAttributesFile),
 	HOOK(ntdll, NtCreateFile),
 	HOOK(ntdll, NtOpenFile),
 	HOOK(ntdll, NtReadFile),
@@ -1238,11 +1242,11 @@ hook_t office_hooks[] = {
 	HOOK(kernel32, CreateDirectoryExW),
 	HOOK(kernel32, RemoveDirectoryA),
 	HOOK(kernel32, RemoveDirectoryW),
-	HOOK(kernel32, FindFirstFileExA),
-	HOOK(kernel32, FindFirstFileExW),
-	HOOK(kernel32, FindNextFileA),
-	HOOK(kernel32, FindNextFileW),
-	HOOK(kernel32, FindClose),
+	HOOK_KEEP(kernel32, FindFirstFileExA),
+	HOOK_KEEP(kernel32, FindFirstFileExW),
+	HOOK_KEEP(kernel32, FindNextFileA),
+	HOOK_KEEP(kernel32, FindNextFileW),
+	HOOK_KEEP(kernel32, FindClose),
 	// Covered by NtCreateFile() but still grab this information
 	HOOK(kernel32, CopyFileA),
 	HOOK(kernel32, CopyFileW),
@@ -1778,7 +1782,7 @@ hook_t ie_hooks[] = {
 	HOOK(ntdll, NtCreateFile),
 	//HOOK(ntdll, NtOpenFile),
 	HOOK(ntdll, NtSetInformationFile),
-	HOOK(ntdll, NtQueryAttributesFile),
+	HOOK_KEEP(ntdll, NtQueryAttributesFile),
 	HOOK(kernel32, DeleteFileA),
 	HOOK(kernel32, DeleteFileW),
 	HOOK(ntdll, NtDeleteFile),

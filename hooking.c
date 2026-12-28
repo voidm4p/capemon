@@ -430,6 +430,40 @@ void tmphookinfo_release(DWORD tid)
 	}
 }
 
+// Counts the call. Whether the function has been called too many times, or too fast.
+static BOOL api_cap_reached(hook_t *h)
+{
+	if (g_config.api_cap) {
+		unsigned int counter = (unsigned int)InterlockedIncrement((volatile LONG *)&h->counter);
+		if (counter >= g_config.api_cap) {
+			DebugOutput("api-cap: %s hook disabled due to count: %d\n", h->funcname, counter);
+			return TRUE;
+		}
+	}
+
+	if (g_config.api_rate_cap) {
+		FILETIME ft;
+
+		if (Old_GetSystemTimeAsFileTime)
+			Old_GetSystemTimeAsFileTime(&ft);
+		else
+			GetSystemTimeAsFileTime(&ft);
+		if (ft.dwLowDateTime - h->hook_timer < HOOK_TIME_SAMPLE) {
+			unsigned int rate_counter = (unsigned int)InterlockedIncrement((volatile LONG *)&h->rate_counter);
+			if (rate_counter > HOOK_RATE_LIMIT / g_config.api_rate_cap) {
+				DebugOutput("api-rate-cap: %s hook disabled due to rate\n", h->funcname);
+				InterlockedExchange((volatile LONG *)&h->rate_counter, 0);
+				return TRUE;
+			}
+		}
+		else {
+			InterlockedExchange((volatile LONG *)&h->rate_counter, 0);
+			h->hook_timer = ft.dwLowDateTime;
+		}
+	}
+	return FALSE;
+}
+
 // returns 1 if we should call our hook, 0 if we should call the original function instead
 // on x86 this is actually: hook, esp, ebp
 // on x64 this is actually: hook, rsp, rip of hook (for unwind-based stack walking)
@@ -460,39 +494,14 @@ int WINAPI enter_hook(hook_t *h, ULONG_PTR sp, ULONG_PTR ebp_or_rip)
 	if ((hookinfo->disable_count < 1) && (h->allow_hook_recursion || force_hook_thread_func(h->funcname) || (!__called_by_hook(sp, ebp_or_rip) /*&& !is_ignored_thread(GetCurrentThreadId())*/))) {
 
 		if ((g_config.api_cap || g_config.api_rate_cap) && h->new_func != &New_RtlDispatchException && h->new_func != &New_NtContinue) {
-			if (h->hook_disabled)
-				return 0;
-
-			if (g_config.api_cap) {
-				unsigned int counter = (unsigned int)InterlockedIncrement((volatile LONG *)&h->counter);
-				if (counter >= g_config.api_cap) {
-					DebugOutput("api-cap: %s hook disabled due to count: %d\n", h->funcname, counter);
-					h->hook_disabled = 1;
+			if (h->hook_disabled) {
+				if (!h->keep_when_capped)
 					return 0;
-				}
 			}
-
-			if (g_config.api_rate_cap) {
-				FILETIME ft;
-				unsigned int rate_counter;
-
-				if (Old_GetSystemTimeAsFileTime)
-					Old_GetSystemTimeAsFileTime(&ft);
-				else
-					GetSystemTimeAsFileTime(&ft);
-				if (ft.dwLowDateTime - h->hook_timer < HOOK_TIME_SAMPLE) {
-					rate_counter = (unsigned int)InterlockedIncrement((volatile LONG *)&h->rate_counter);
-					if (rate_counter > HOOK_RATE_LIMIT / g_config.api_rate_cap) {
-						DebugOutput("api-rate-cap: %s hook disabled due to rate\n", h->funcname);
-						InterlockedExchange((volatile LONG *)&h->rate_counter, 0);
-						h->hook_disabled = 1;
-						return 0;
-					}
-				}
-				else {
-					InterlockedExchange((volatile LONG *)&h->rate_counter, 0);
-					h->hook_timer = ft.dwLowDateTime;
-				}
+			else if (api_cap_reached(h)) {
+				h->hook_disabled = 1;
+				if (!h->keep_when_capped)
+					return 0;
 			}
 		}
 

@@ -123,6 +123,9 @@ typedef struct _hook_t {
 	unsigned int counter;
 	unsigned int rate_counter;
 	unsigned int hook_disabled;
+
+	// past the API caps go on calling it, without logging: it changes what the caller gets
+	int keep_when_capped;
 } hook_t;
 
 typedef struct _hook_info_t {
